@@ -1,0 +1,1 @@
+UPDATE public.user_storage SET storage_plan = 'free', storage_limit_gb = 4, storage_used_bytes = 0, updated_at = now(); DELETE FROM public.user_media;

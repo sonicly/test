@@ -1,0 +1,3 @@
+
+ALTER TABLE public.profiles 
+ADD COLUMN IF NOT EXISTS selected_theme text NOT NULL DEFAULT 'default';
