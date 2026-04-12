@@ -20,29 +20,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   try {
-    // Authenticate the request
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(
-        JSON.stringify({ success: false, error: "Missing authorization header" }),
-        { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders } }
-      );
-    }
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
-
-    const token = authHeader.replace("Bearer ", "");
-    const { data: userData, error: authError } = await supabase.auth.getUser(token);
-    if (authError || !userData.user) {
-      return new Response(
-        JSON.stringify({ success: false, error: "Invalid or expired token" }),
-        { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders } }
-      );
-    }
-
     console.log("Processing invitation email request...");
 
     const { invitedEmail, roomName, roomCode, inviterName, roomUrl }: InvitationEmailRequest = await req.json();
@@ -169,9 +146,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
     console.log("Email sent successfully:", emailResponse);
 
     // Log the invitation email event for analytics
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+    );
+
     await supabase.from("site_analytics").insert({
       event_type: "invitation_email",
-      user_id: userData.user.id,
       metadata: { invited_email: invitedEmail, room_name: roomName },
     });
 

@@ -14,30 +14,6 @@ export type Database = {
   }
   public: {
     Tables: {
-      admin_auth_attempts: {
-        Row: {
-          admin_id: string
-          attempted_at: string
-          id: string
-          session_token: string | null
-          success: boolean
-        }
-        Insert: {
-          admin_id: string
-          attempted_at?: string
-          id?: string
-          session_token?: string | null
-          success?: boolean
-        }
-        Update: {
-          admin_id?: string
-          attempted_at?: string
-          id?: string
-          session_token?: string | null
-          success?: boolean
-        }
-        Relationships: []
-      }
       admin_credentials: {
         Row: {
           admin_id: string
@@ -145,7 +121,6 @@ export type Database = {
           display_name: string | null
           email: string | null
           id: string
-          selected_theme: string
           updated_at: string
           user_id: string
         }
@@ -154,7 +129,6 @@ export type Database = {
           display_name?: string | null
           email?: string | null
           id?: string
-          selected_theme?: string
           updated_at?: string
           user_id: string
         }
@@ -163,7 +137,6 @@ export type Database = {
           display_name?: string | null
           email?: string | null
           id?: string
-          selected_theme?: string
           updated_at?: string
           user_id?: string
         }
@@ -444,10 +417,6 @@ export type Database = {
     }
     Functions: {
       generate_room_code: { Args: never; Returns: string }
-      verify_admin_password: {
-        Args: { p_admin_id: string; p_password: string }
-        Returns: boolean
-      }
     }
     Enums: {
       [_ in never]: never

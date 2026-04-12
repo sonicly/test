@@ -120,16 +120,16 @@ const Admin = () => {
       );
       const result = await res.json();
 
-      if (result.success && result.session_token) {
+      if (result.success) {
         setIsAuthenticated(true);
-        setAdminSession(result.session_token);
+        setAdminSession(adminId);
         toast({
           title: "Access Granted",
           description: "Welcome to the command center.",
         });
         addTerminalLog("SYSTEM: Admin authentication successful");
-        fetchAnalytics(result.session_token);
-        fetchComplaints(result.session_token);
+        fetchAnalytics(adminId);
+        fetchComplaints(adminId);
       } else {
         toast({
           title: "Access Denied",

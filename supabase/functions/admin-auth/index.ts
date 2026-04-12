@@ -26,51 +26,24 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
     );
 
-    // Rate limiting: check recent failed attempts (max 5 in 15 minutes)
-    const fifteenMinAgo = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-    const { count: recentFailures } = await supabase
-      .from("admin_auth_attempts")
-      .select("*", { count: "exact", head: true })
+    const { data, error } = await supabase
+      .from("admin_credentials")
+      .select("admin_id")
       .eq("admin_id", admin_id)
-      .eq("success", false)
-      .gte("attempted_at", fifteenMinAgo);
+      .eq("password_hash", password)
+      .maybeSingle();
 
-    if ((recentFailures ?? 0) >= 5) {
-      return new Response(
-        JSON.stringify({ error: "Too many failed attempts. Try again later." }),
-        { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    // Verify password using secure bcrypt comparison via RPC
-    const { data: isValid, error: rpcError } = await supabase
-      .rpc("verify_admin_password", { p_admin_id: admin_id, p_password: password });
-
-    if (rpcError) {
-      console.error("RPC error:", rpcError);
+    if (error) {
+      console.error("DB error:", error);
       return new Response(
         JSON.stringify({ error: "Server error" }),
         { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Generate session token
-    const encoder = new TextEncoder();
-    const data = encoder.encode(admin_id + Date.now().toString() + crypto.randomUUID());
-    const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const sessionToken = hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-
-    // Log the attempt with session token
-    await supabase.from("admin_auth_attempts").insert({
-      admin_id,
-      success: !!isValid,
-      session_token: isValid ? sessionToken : null,
-    });
-
-    if (isValid) {
+    if (data) {
       return new Response(
-        JSON.stringify({ success: true, session_token: sessionToken }),
+        JSON.stringify({ success: true }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     } else {

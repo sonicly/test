@@ -25,19 +25,15 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
     );
 
-    // Validate session token against stored tokens (valid for 24 hours)
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { data: adminCheck } = await supabase
-      .from("admin_auth_attempts")
+      .from("admin_credentials")
       .select("admin_id")
-      .eq("session_token", session_token)
-      .eq("success", true)
-      .gte("attempted_at", twentyFourHoursAgo)
+      .eq("admin_id", session_token)
       .maybeSingle();
 
     if (!adminCheck) {
       return new Response(
-        JSON.stringify({ error: "Invalid or expired admin session" }),
+        JSON.stringify({ error: "Invalid admin session" }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }

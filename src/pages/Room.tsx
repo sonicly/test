@@ -33,7 +33,7 @@ import { format } from "date-fns";
 import RoomMediaPlayer from "@/components/RoomMediaPlayer";
 import RoomThemePicker from "@/components/RoomThemePicker";
 import { RoomTheme, getThemeById } from "@/components/room-themes";
-import { useRoomTheme } from "@/hooks/useRoomTheme";
+import { useSubscription } from "@/hooks/useSubscription";
 
 interface Room {
   id: string;
@@ -92,7 +92,8 @@ const Room = () => {
   const [requestMessage, setRequestMessage] = useState("");
   const [userAccessRequest, setUserAccessRequest] = useState<AccessRequest | null>(null);
   const [requestingAccess, setRequestingAccess] = useState(false);
-  const { theme: roomTheme, setTheme: setRoomTheme, userPlan } = useRoomTheme();
+  const [roomTheme, setRoomTheme] = useState<RoomTheme>(getThemeById("default"));
+  const { plan: userPlan } = useSubscription();
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -764,7 +765,7 @@ const Room = () => {
   }
 
   return (
-    <div className={`min-h-screen ${roomTheme.background} ${roomTheme.textColor}`}>
+    <div className="min-h-screen bg-background">
       <Header />
       <main className="pt-32 pb-20 px-6">
         <div className="container mx-auto max-w-4xl">

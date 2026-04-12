@@ -150,7 +150,8 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
 
     channel
       .on("broadcast", { event: "media-sync" }, (payload) => {
-
+        // Only viewers process incoming broadcasts
+        if (canControl) return;
 
         const msg = payload.payload as {
           type: "play" | "pause" | "seek" | "stop" | "load" | "heartbeat";
@@ -167,10 +168,12 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
 
         switch (msg.type) {
           case "play":
+          case "heartbeat":
             if (el && msg.currentTime !== undefined) {
               const age = (Date.now() - (msg.timestamp || Date.now())) / 1000;
               const target = msg.currentTime + age;
-              if (Math.abs(el.currentTime - target) > 0.5) {
+              // Only hard-seek if drift > 2 seconds
+              if (Math.abs(el.currentTime - target) > 2) {
                 el.currentTime = target;
               }
               if (el.paused) el.play().catch(() => {});
@@ -178,25 +181,6 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
             setMediaState((prev) =>
               prev ? { ...prev, is_playing: true, current_time_seconds: msg.currentTime ?? prev.current_time_seconds } : prev
             );
-            break;
-          case "heartbeat":
-            if (el && msg.currentTime !== undefined) {
-              const age = (Date.now() - (msg.timestamp || Date.now())) / 1000;
-              const target = msg.currentTime + age;
-              const drift = Math.abs(el.currentTime - target);
-              // Smooth correction: only seek if drift > 0.5s
-              if (drift > 3) {
-                // Large drift: pause → seek → play
-                el.pause();
-                el.currentTime = target;
-                el.play().catch(() => {});
-              } else if (drift > 0.5) {
-                // Small drift: smooth seek only (no pause/play stutter)
-                el.currentTime = target;
-              }
-              // Ensure playing state matches
-              if (el.paused) el.play().catch(() => {});
-            }
             break;
           case "pause":
             if (el) {
@@ -209,7 +193,9 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
             break;
           case "seek":
             if (el && msg.currentTime !== undefined) {
-              el.currentTime = msg.currentTime;
+              if (Math.abs(el.currentTime - msg.currentTime) > 2) {
+                el.currentTime = msg.currentTime;
+              }
             }
             setMediaState((prev) =>
               prev ? { ...prev, current_time_seconds: msg.currentTime ?? prev.current_time_seconds } : prev
@@ -256,8 +242,8 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
           } else {
             const newState = payload.new as MediaState;
             setMediaState(newState);
-            // Sync from DB changes unless we made the change
-            if (newState.updated_by !== user?.id) {
+            // Only viewers sync from DB changes
+            if (!canControl && newState.updated_by !== user?.id) {
               syncPlayback(newState);
             }
           }
@@ -288,9 +274,9 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     };
   }, [roomId, user?.id, isHost, canControl]);
 
-  // ── Host heartbeat: broadcast current time every 1 second ──
+  // ── Host heartbeat: broadcast current time every 5 seconds ──
   useEffect(() => {
-    if (!isHost || !mediaState?.is_playing) {
+    if (!canControl || !mediaState?.is_playing) {
       if (heartbeatRef.current) {
         clearInterval(heartbeatRef.current);
         heartbeatRef.current = null;
@@ -301,17 +287,14 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     heartbeatRef.current = setInterval(() => {
       const el = getMediaElement();
       if (!el || el.paused) return;
+      const now = Date.now();
+      if (now - lastBroadcastRef.current < 4000) return; // debounce
+      lastBroadcastRef.current = now;
       const ct = el.currentTime;
       broadcast("heartbeat", { currentTime: ct });
-      lastBroadcastRef.current = Date.now();
-    }, 1000);
-
-    // Persist to DB less frequently (every 5s) for late joiners
-    const dbPersistInterval = setInterval(() => {
-      const el = getMediaElement();
-      if (!el || el.paused) return;
+      // Persist to DB for late joiners
       supabase.from("room_media_state").update({
-        current_time_seconds: el.currentTime,
+        current_time_seconds: ct,
         updated_by: user?.id,
         updated_at: new Date().toISOString(),
       }).eq("room_id", roomId).then(() => {});
@@ -322,9 +305,8 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
         clearInterval(heartbeatRef.current);
         heartbeatRef.current = null;
       }
-      clearInterval(dbPersistInterval);
     };
-  }, [isHost, mediaState?.is_playing, roomId, user?.id, getMediaElement, broadcast]);
+  }, [canControl, mediaState?.is_playing, roomId, user?.id, getMediaElement, broadcast]);
 
   // ── Load stream when media state changes ──
   useEffect(() => {
@@ -339,7 +321,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
   // ── Sync play/pause from state (viewers) ──
   useEffect(() => {
     if (!mediaState || !streamUrl || isSyncingRef.current) return;
-    if (mediaState.updated_by === user?.id) return; // Ignore if we made the change
+    if (canControl) return; // Host controls natively
     const el = getMediaElement();
     if (!el) return;
     if (mediaState.is_playing && el.paused) {
@@ -347,7 +329,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     } else if (!mediaState.is_playing && !el.paused) {
       el.pause();
     }
-  }, [mediaState?.is_playing, mediaState?.updated_by, user?.id, streamUrl]);
+  }, [mediaState?.is_playing, streamUrl, canControl]);
 
   // ── Timeline: update currentTime from native timeupdate ──
   useEffect(() => {
@@ -429,7 +411,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
         ? state.current_time_seconds + stateAge
         : state.current_time_seconds;
 
-      if (Math.abs(el.currentTime - targetTime) > 0.5) {
+      if (Math.abs(el.currentTime - targetTime) > 2) {
         el.currentTime = targetTime;
       }
 
@@ -481,28 +463,13 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     const ct = el?.currentTime ?? mediaState.current_time_seconds;
     const newIsPlaying = !mediaState.is_playing;
 
-    // Update local state immediately so button reflects reality
-    setMediaState((prev) => prev ? { ...prev, is_playing: newIsPlaying, current_time_seconds: ct } : prev);
-
-    // Control the actual player
-    if (el) {
-      isSyncingRef.current = true;
-      if (newIsPlaying) {
-        el.play().catch(() => {});
-      } else {
-        el.pause();
-      }
-      setTimeout(() => { isSyncingRef.current = false; }, 300);
-    }
-
-    // Broadcast and persist
-    broadcast(newIsPlaying ? "play" : "pause", { currentTime: ct });
-    lastBroadcastRef.current = Date.now();
-
     await supabase.from("room_media_state").update({
       is_playing: newIsPlaying, updated_by: user?.id, updated_at: new Date().toISOString(),
       current_time_seconds: ct,
     }).eq("room_id", roomId);
+
+    broadcast(newIsPlaying ? "play" : "pause", { currentTime: ct });
+    lastBroadcastRef.current = Date.now();
   };
 
   const stopMedia = async () => {
