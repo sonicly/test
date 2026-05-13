@@ -5,7 +5,6 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Slider } from "@/components/ui/slider";
 import {
   Play,
   Pause,
@@ -90,13 +89,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
   const [loading, setLoading] = useState(false);
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [streamLoading, setStreamLoading] = useState(false);
-
-  // Sync guard: when true, ignore native player events to prevent feedback loops
-  const isSyncingRef = useRef(false);
-
-  // Timeline state
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [isSyncing, setIsSyncing] = useState(false);
 
   // Guest media picker dialog
   const [showMyMedia, setShowMyMedia] = useState(false);
@@ -117,32 +110,11 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
   const [incomingRequest, setIncomingRequest] = useState<MediaPlayRequest | null>(null);
 
   const canControl = isHost || mediaControlMode === "open";
-  const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastBroadcastRef = useRef<number>(0);
+  const syncIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lastSyncRef = useRef<number>(0);
   const broadcastChannelRef = useRef<RealtimeChannel | null>(null);
 
-  // ── Helper: get the active media element ──
-  const getMediaElement = useCallback(() => {
-    if (mediaState?.file_name?.match(/\.(mp4|webm|mov|avi|mkv)$/i)) return videoRef.current;
-    return audioRef.current;
-  }, [mediaState?.file_name]);
-
-  const isVideoFile = mediaState?.file_name?.match(/\.(mp4|webm|mov|avi|mkv)$/i);
-
-  // ── Helper: broadcast (host/controller only) ──
-  const broadcast = useCallback(
-    (type: string, payload: Record<string, any> = {}) => {
-      if (!canControl) return; // Viewers NEVER broadcast
-      broadcastChannelRef.current?.send({
-        type: "broadcast",
-        event: "media-sync",
-        payload: { type, ...payload, timestamp: Date.now() },
-      });
-    },
-    [canControl]
-  );
-
-  // ── Realtime Broadcast channel ──
+  // ── Realtime Broadcast channel for instant sync ──
   useEffect(() => {
     const channel = supabase.channel(`media-broadcast-${roomId}`, {
       config: { broadcast: { self: false } },
@@ -150,11 +122,8 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
 
     channel
       .on("broadcast", { event: "media-sync" }, (payload) => {
-        // Only viewers process incoming broadcasts
-        if (canControl) return;
-
         const msg = payload.payload as {
-          type: "play" | "pause" | "seek" | "stop" | "load" | "heartbeat";
+          type: "play" | "pause" | "seek" | "stop" | "load";
           currentTime?: number;
           fileName?: string;
           fileUrl?: string;
@@ -163,20 +132,13 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
 
         const el = getMediaElement();
 
-        // Set syncing flag to suppress native event handlers
-        isSyncingRef.current = true;
-
         switch (msg.type) {
           case "play":
-          case "heartbeat":
             if (el && msg.currentTime !== undefined) {
               const age = (Date.now() - (msg.timestamp || Date.now())) / 1000;
               const target = msg.currentTime + age;
-              // Only hard-seek if drift > 2 seconds
-              if (Math.abs(el.currentTime - target) > 2) {
-                el.currentTime = target;
-              }
-              if (el.paused) el.play().catch(() => {});
+              if (Math.abs(el.currentTime - target) > 1) el.currentTime = target;
+              el.play().catch(() => {});
             }
             setMediaState((prev) =>
               prev ? { ...prev, is_playing: true, current_time_seconds: msg.currentTime ?? prev.current_time_seconds } : prev
@@ -185,7 +147,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
           case "pause":
             if (el) {
               if (msg.currentTime !== undefined) el.currentTime = msg.currentTime;
-              if (!el.paused) el.pause();
+              el.pause();
             }
             setMediaState((prev) =>
               prev ? { ...prev, is_playing: false, current_time_seconds: msg.currentTime ?? prev.current_time_seconds } : prev
@@ -193,9 +155,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
             break;
           case "seek":
             if (el && msg.currentTime !== undefined) {
-              if (Math.abs(el.currentTime - msg.currentTime) > 2) {
-                el.currentTime = msg.currentTime;
-              }
+              el.currentTime = msg.currentTime;
             }
             setMediaState((prev) =>
               prev ? { ...prev, current_time_seconds: msg.currentTime ?? prev.current_time_seconds } : prev
@@ -208,12 +168,10 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
             );
             break;
           case "load":
+            // A new file is being played — refetch state from DB
             fetchMediaState();
             break;
         }
-
-        // Reset syncing flag after a tick
-        setTimeout(() => { isSyncingRef.current = false; }, 300);
       })
       .subscribe();
 
@@ -223,9 +181,21 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       supabase.removeChannel(channel);
       broadcastChannelRef.current = null;
     };
-  }, [roomId, canControl]);
+  }, [roomId]);
 
-  // ── Fetch initial media state & postgres_changes fallback ──
+  // Helper to broadcast an event
+  const broadcast = useCallback(
+    (type: string, payload: Record<string, any> = {}) => {
+      broadcastChannelRef.current?.send({
+        type: "broadcast",
+        event: "media-sync",
+        payload: { type, ...payload, timestamp: Date.now() },
+      });
+    },
+    []
+  );
+
+  // Fetch initial media state & requests + postgres_changes fallback
   useEffect(() => {
     fetchMediaState();
     fetchPlayRequests();
@@ -242,8 +212,8 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
           } else {
             const newState = payload.new as MediaState;
             setMediaState(newState);
-            // Only viewers sync from DB changes
-            if (!canControl && newState.updated_by !== user?.id) {
+            // Only sync from DB changes if we're not the one who made the change
+            if (newState.updated_by !== user?.id) {
               syncPlayback(newState);
             }
           }
@@ -272,43 +242,43 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       supabase.removeChannel(mediaChannel);
       supabase.removeChannel(requestsChannel);
     };
-  }, [roomId, user?.id, isHost, canControl]);
+  }, [roomId, user?.id, isHost]);
 
-  // ── Host heartbeat: broadcast current time every 5 seconds ──
+  // Controller: periodically broadcast current playback time
   useEffect(() => {
     if (!canControl || !mediaState?.is_playing) {
-      if (heartbeatRef.current) {
-        clearInterval(heartbeatRef.current);
-        heartbeatRef.current = null;
+      if (syncIntervalRef.current) {
+        clearInterval(syncIntervalRef.current);
+        syncIntervalRef.current = null;
       }
       return;
     }
 
-    heartbeatRef.current = setInterval(() => {
+    syncIntervalRef.current = setInterval(() => {
       const el = getMediaElement();
       if (!el || el.paused) return;
       const now = Date.now();
-      if (now - lastBroadcastRef.current < 4000) return; // debounce
-      lastBroadcastRef.current = now;
-      const ct = el.currentTime;
-      broadcast("heartbeat", { currentTime: ct });
-      // Persist to DB for late joiners
+      if (now - lastSyncRef.current < 2000) return;
+      lastSyncRef.current = now;
+      const currentTime = el.currentTime;
+      // Broadcast seek for instant sync + persist to DB
+      broadcast("seek", { currentTime });
       supabase.from("room_media_state").update({
-        current_time_seconds: ct,
+        current_time_seconds: currentTime,
         updated_by: user?.id,
         updated_at: new Date().toISOString(),
       }).eq("room_id", roomId).then(() => {});
-    }, 5000);
+    }, 3000);
 
     return () => {
-      if (heartbeatRef.current) {
-        clearInterval(heartbeatRef.current);
-        heartbeatRef.current = null;
+      if (syncIntervalRef.current) {
+        clearInterval(syncIntervalRef.current);
+        syncIntervalRef.current = null;
       }
     };
-  }, [canControl, mediaState?.is_playing, roomId, user?.id, getMediaElement, broadcast]);
+  }, [canControl, mediaState?.is_playing, roomId, user?.id]);
 
-  // ── Load stream when media state changes ──
+  // Load stream when media state changes
   useEffect(() => {
     if (mediaState?.file_url && mediaState.is_playing) {
       loadStream(mediaState.file_url);
@@ -318,10 +288,9 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     }
   }, [mediaState?.file_url]);
 
-  // ── Sync play/pause from state (viewers) ──
+  // Sync play/pause
   useEffect(() => {
-    if (!mediaState || !streamUrl || isSyncingRef.current) return;
-    if (canControl) return; // Host controls natively
+    if (!mediaState || !streamUrl || isSyncing) return;
     const el = getMediaElement();
     if (!el) return;
     if (mediaState.is_playing && el.paused) {
@@ -329,30 +298,14 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     } else if (!mediaState.is_playing && !el.paused) {
       el.pause();
     }
-  }, [mediaState?.is_playing, streamUrl, canControl]);
+  }, [mediaState?.is_playing, streamUrl, isSyncing]);
 
-  // ── Timeline: update currentTime from native timeupdate ──
-  useEffect(() => {
-    const el = getMediaElement();
-    if (!el) return;
-    const onTimeUpdate = () => {
-      setCurrentTime(el.currentTime);
-    };
-    const onDurationChange = () => {
-      if (el.duration && isFinite(el.duration)) setDuration(el.duration);
-    };
-    const onLoadedMetadata = () => {
-      if (el.duration && isFinite(el.duration)) setDuration(el.duration);
-    };
-    el.addEventListener("timeupdate", onTimeUpdate);
-    el.addEventListener("durationchange", onDurationChange);
-    el.addEventListener("loadedmetadata", onLoadedMetadata);
-    return () => {
-      el.removeEventListener("timeupdate", onTimeUpdate);
-      el.removeEventListener("durationchange", onDurationChange);
-      el.removeEventListener("loadedmetadata", onLoadedMetadata);
-    };
-  }, [getMediaElement, streamUrl]);
+  const getMediaElement = () => {
+    if (mediaState?.file_name?.match(/\.(mp4|webm|mov|avi|mkv)$/i)) return videoRef.current;
+    return audioRef.current;
+  };
+
+  const isVideoFile = mediaState?.file_name?.match(/\.(mp4|webm|mov|avi|mkv)$/i);
 
   const fetchMediaState = async () => {
     const { data } = await supabase
@@ -362,9 +315,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       .maybeSingle();
     if (data) {
       setMediaState(data as MediaState);
-      if (data.file_url) {
-        loadStream(data.file_url);
-      }
+      if (data.file_url && data.is_playing) loadStream(data.file_url);
     }
   };
 
@@ -389,7 +340,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(blob);
       setStreamUrl(blobUrl);
-      // After stream loads, sync to current position (for late joiners)
+      // After stream loads, sync to the current position
       setTimeout(() => {
         if (mediaState) syncPlayback(mediaState);
       }, 300);
@@ -403,14 +354,16 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
   };
 
   const syncPlayback = (state: MediaState) => {
-    isSyncingRef.current = true;
+    setIsSyncing(true);
     const el = getMediaElement();
     if (el) {
+      // Calculate time offset since the state was updated
       const stateAge = (Date.now() - new Date(state.updated_at).getTime()) / 1000;
       const targetTime = state.is_playing
         ? state.current_time_seconds + stateAge
         : state.current_time_seconds;
-
+      
+      // Only seek if difference is > 2 seconds to avoid constant micro-seeks
       if (Math.abs(el.currentTime - targetTime) > 2) {
         el.currentTime = targetTime;
       }
@@ -421,7 +374,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
         el.pause();
       }
     }
-    setTimeout(() => { isSyncingRef.current = false; }, 500);
+    setTimeout(() => setIsSyncing(false), 500);
   };
 
   const stopPlayback = () => {
@@ -429,8 +382,6 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     if (videoRef.current) videoRef.current.pause();
     if (streamUrl) URL.revokeObjectURL(streamUrl);
     setStreamUrl(null);
-    setCurrentTime(0);
-    setDuration(0);
   };
 
   const playFileInRoom = async (fileName: string, fileUrl: string) => {
@@ -460,16 +411,15 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
   const togglePlayPause = async () => {
     if (!canControl || !mediaState) return;
     const el = getMediaElement();
-    const ct = el?.currentTime ?? mediaState.current_time_seconds;
+    const currentTime = el?.currentTime ?? mediaState.current_time_seconds;
     const newIsPlaying = !mediaState.is_playing;
 
     await supabase.from("room_media_state").update({
       is_playing: newIsPlaying, updated_by: user?.id, updated_at: new Date().toISOString(),
-      current_time_seconds: ct,
+      current_time_seconds: currentTime,
     }).eq("room_id", roomId);
 
-    broadcast(newIsPlaying ? "play" : "pause", { currentTime: ct });
-    lastBroadcastRef.current = Date.now();
+    broadcast(newIsPlaying ? "play" : "pause", { currentTime });
   };
 
   const stopMedia = async () => {
@@ -480,63 +430,6 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     }).eq("room_id", roomId);
     broadcast("stop");
     stopPlayback();
-  };
-
-  // Host seek via timeline
-  const handleTimelineSeek = (value: number[]) => {
-    if (!canControl) return;
-    const el = getMediaElement();
-    if (!el) return;
-    const seekTo = value[0];
-    el.currentTime = seekTo;
-    broadcast("seek", { currentTime: seekTo });
-    lastBroadcastRef.current = Date.now();
-    supabase.from("room_media_state").update({
-      current_time_seconds: seekTo,
-      updated_by: user?.id,
-      updated_at: new Date().toISOString(),
-    }).eq("room_id", roomId);
-  };
-
-  // Native event handlers — only host broadcasts; viewers ignore via isSyncingRef
-  const handleNativePlay = () => {
-    if (isSyncingRef.current || !canControl) return;
-    const el = getMediaElement();
-    if (!el) return;
-    const ct = el.currentTime;
-    broadcast("play", { currentTime: ct });
-    lastBroadcastRef.current = Date.now();
-    supabase.from("room_media_state").update({
-      is_playing: true, current_time_seconds: ct,
-      updated_by: user?.id, updated_at: new Date().toISOString(),
-    }).eq("room_id", roomId);
-  };
-
-  const handleNativePause = () => {
-    if (isSyncingRef.current || !canControl) return;
-    const el = getMediaElement();
-    if (!el || el.ended) return;
-    const ct = el.currentTime;
-    broadcast("pause", { currentTime: ct });
-    lastBroadcastRef.current = Date.now();
-    supabase.from("room_media_state").update({
-      is_playing: false, current_time_seconds: ct,
-      updated_by: user?.id, updated_at: new Date().toISOString(),
-    }).eq("room_id", roomId);
-  };
-
-  const handleNativeSeeked = () => {
-    if (isSyncingRef.current || !canControl) return;
-    const el = getMediaElement();
-    if (!el) return;
-    const ct = el.currentTime;
-    broadcast("seek", { currentTime: ct });
-    lastBroadcastRef.current = Date.now();
-    supabase.from("room_media_state").update({
-      current_time_seconds: ct,
-      updated_by: user?.id,
-      updated_at: new Date().toISOString(),
-    }).eq("room_id", roomId);
   };
 
   // Guest: submit a play request
@@ -594,17 +487,19 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     fetchDriveFiles(setHostDriveFiles, setHostDriveLoading);
   };
 
+  // Guest picks a file from their drive
   const guestPickFile = (file: DriveFile) => {
-    const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/google-drive?action=stream&fileId=${file.id}`;
+    const streamUrl = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/google-drive?action=stream&fileId=${file.id}`;
     if (canControl) {
-      playFileInRoom(file.name, url);
+      playFileInRoom(file.name, streamUrl);
       setShowMyMedia(false);
     } else {
-      setConfirmRequest({ name: file.name, url });
+      setConfirmRequest({ name: file.name, url: streamUrl });
       setShowMyMedia(false);
     }
   };
 
+  // Host picks a file from their drive
   const hostPickFile = (file: DriveFile) => {
     const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/google-drive?action=stream&fileId=${file.id}`;
     playFileInRoom(file.name, url);
@@ -622,6 +517,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       return;
     }
 
+    // Sanitize filename to remove emoji/special unicode chars
     const sanitize = (n: string) => {
       const ext = n.lastIndexOf('.') > 0 ? n.slice(n.lastIndexOf('.')) : '';
       const base = n.slice(0, n.length - ext.length)
@@ -635,10 +531,11 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
 
     setUploadingToDrive(true);
     try {
-      const CHUNK_THRESHOLD = 50 * 1024 * 1024;
+      const CHUNK_THRESHOLD = 50 * 1024 * 1024; // 50MB
       let uploadedFileId: string | null = null;
 
       if (file.size > CHUNK_THRESHOLD) {
+        // Client-side chunked upload
         const initRes = await fetch(
           `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/google-drive?action=upload`,
           {
@@ -690,6 +587,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
           offset = end;
         }
       } else {
+        // Small file: traditional FormData upload
         const formData = new FormData();
         formData.append("file", new File([file], safeName, { type: file.type }));
         const res = await fetch(
@@ -705,8 +603,11 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
       }
 
       toast({ title: "Uploaded!", description: `${file.name} uploaded to your Drive.` });
+
+      // Refresh the list
       await fetchDriveFiles(setMyDriveFiles, setDriveLoading);
 
+      // Auto-request to play the new file
       if (uploadedFileId) {
         const streamFileUrl = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/google-drive?action=stream&fileId=${uploadedFileId}`;
         if (canControl) {
@@ -767,13 +668,6 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
   };
 
-  const formatTime = (seconds: number) => {
-    if (!isFinite(seconds) || seconds < 0) return "0:00";
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${m}:${s.toString().padStart(2, "0")}`;
-  };
-
   return (
     <>
       <Card className="glass-card border-primary/20 overflow-hidden">
@@ -818,12 +712,40 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
                   ref={videoRef}
                   src={streamUrl}
                   className="w-full aspect-video bg-black"
-                  controls={false}
+                  controls={canControl}
                   autoPlay={mediaState.is_playing}
-                  onEnded={() => { if (canControl) stopMedia(); }}
-                  onPlay={handleNativePlay}
-                  onPause={handleNativePause}
-                  onSeeked={handleNativeSeeked}
+                  onEnded={stopMedia}
+                  onSeeked={() => {
+                    if (canControl && videoRef.current) {
+                      const ct = videoRef.current.currentTime;
+                      broadcast("seek", { currentTime: ct });
+                      supabase.from("room_media_state").update({
+                        current_time_seconds: ct,
+                        updated_by: user?.id,
+                        updated_at: new Date().toISOString(),
+                      }).eq("room_id", roomId);
+                    }
+                  }}
+                  onPlay={() => {
+                    if (canControl) {
+                      const ct = videoRef.current?.currentTime ?? 0;
+                      broadcast("play", { currentTime: ct });
+                      supabase.from("room_media_state").update({
+                        is_playing: true, current_time_seconds: ct,
+                        updated_by: user?.id, updated_at: new Date().toISOString(),
+                      }).eq("room_id", roomId);
+                    }
+                  }}
+                  onPause={() => {
+                    if (canControl && videoRef.current && !videoRef.current.ended) {
+                      const ct = videoRef.current.currentTime;
+                      broadcast("pause", { currentTime: ct });
+                      supabase.from("room_media_state").update({
+                        is_playing: false, current_time_seconds: ct,
+                        updated_by: user?.id, updated_at: new Date().toISOString(),
+                      }).eq("room_id", roomId);
+                    }
+                  }}
                 />
               ) : (
                 <div className="relative bg-gradient-to-br from-background via-secondary/20 to-background">
@@ -838,37 +760,9 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
                       </p>
                     </div>
                   </div>
-                  <audio
-                    ref={audioRef}
-                    src={streamUrl}
-                    autoPlay={mediaState.is_playing}
-                    onEnded={() => { if (canControl) stopMedia(); }}
-                    onPlay={handleNativePlay}
-                    onPause={handleNativePause}
-                    onSeeked={handleNativeSeeked}
-                  />
+                  <audio ref={audioRef} src={streamUrl} autoPlay={mediaState.is_playing} onEnded={stopMedia} />
                 </div>
               )}
-
-              {/* ── Timeline / Seekbar ── */}
-              <div className="px-4 py-2 bg-secondary/20 border-t border-border/30">
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-muted-foreground font-mono w-10 text-right">
-                    {formatTime(currentTime)}
-                  </span>
-                  <Slider
-                    value={[currentTime]}
-                    max={duration || 1}
-                    step={0.5}
-                    onValueChange={canControl ? handleTimelineSeek : undefined}
-                    disabled={!canControl}
-                    className={`flex-1 ${!canControl ? "opacity-70 pointer-events-none" : ""}`}
-                  />
-                  <span className="text-[10px] text-muted-foreground font-mono w-10">
-                    {formatTime(duration)}
-                  </span>
-                </div>
-              </div>
             </>
           )}
 
@@ -900,6 +794,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
                 </>
               )}
 
+              {/* Host: Media Panel button */}
               {isHost && (
                 <Button size="sm" variant="default" onClick={openHostPanel} className="gap-1.5">
                   <MonitorPlay className="w-4 h-4" />
@@ -907,6 +802,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
                 </Button>
               )}
 
+              {/* Guest: My Storage icon */}
               {!isHost && (
                 <Button size="sm" variant="outline" onClick={openGuestMedia} className="gap-1.5">
                   <FolderOpen className="w-4 h-4" />
@@ -984,11 +880,19 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
                 </p>
               </div>
               <div className="flex gap-2">
-                <Button variant="default" className="flex-1 gap-1.5" onClick={() => approveRequest(incomingRequest)}>
+                <Button
+                  variant="default"
+                  className="flex-1 gap-1.5"
+                  onClick={() => approveRequest(incomingRequest)}
+                >
                   <Check className="w-4 h-4" />
                   Accept & Play
                 </Button>
-                <Button variant="outline" className="flex-1 gap-1.5 text-destructive border-destructive/30" onClick={() => rejectRequest(incomingRequest)}>
+                <Button
+                  variant="outline"
+                  className="flex-1 gap-1.5 text-destructive border-destructive/30"
+                  onClick={() => rejectRequest(incomingRequest)}
+                >
                   <X className="w-4 h-4" />
                   Reject
                 </Button>
@@ -1035,6 +939,7 @@ const RoomMediaPlayer = ({ roomId, isHost, mediaControlMode, profiles }: Props) 
           </DialogHeader>
 
           <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+            {/* Upload to Drive */}
             <input ref={driveFileInputRef} type="file" accept="audio/*,video/*" className="hidden" onChange={handleGuestUploadToDrive} />
             <Button
               variant="outline"
